@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Band</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--ink:#14212e;--mute:#5d6b79;--line:#c9d1d9;--red:#c92f45;--blue:#1769aa}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1821;--ink:#e8eef3;--mute:#93a2b0;--line:#2b3b4a;--red:#ff6b7d;--blue:#66b7f0}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 Barlow,system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:calc(env(safe-area-inset-top) + 16px) 18px 40px}
+h2{font-size:1.1rem;margin:28px 0 8px;border-top:1px solid var(--line);padding-top:16px}
+button,select{font:inherit;font-weight:600;padding:10px 14px;border:1px solid var(--ink);border-radius:8px;background:none;color:var(--ink)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+#bpm{font-size:6rem;font-weight:600;color:var(--red);line-height:1}
+.m{color:var(--mute)}
+dl{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:0}
+dd{margin:0;font-size:2rem;font-weight:600}
+svg{width:100%;height:130px}
+</style></head><body><main>
+<div class="row"><span id="status" class="m">Not connected</span><button id="connect">Connect band</button></div>
+<p><span id="bpm">––</span> bpm</p>
+<div class="row" style="justify-content:flex-start"><button data-a="live">Start live heart rate</button><button data-a="spo">Measure oxygen</button></div>
+<h2>Today</h2>
+<dl><div><dt class="m">Steps</dt><dd id="steps">–</dd></div><div><dt class="m">Distance, km</dt><dd id="km">–</dd></div>
+<div><dt class="m">Calories, kcal</dt><dd id="kcal">–</dd></div><div><dt class="m">Active minutes</dt><dd id="mins">–</dd></div></dl>
+<h2>Heart rate today</h2><div id="hrc" class="m">Connect to load.</div>
+<h2>Blood oxygen today</h2><div id="o2c" class="m">Connect to load.</div>
+<h2>Steps by day</h2><div id="daysc" class="m">Builds up each time you sync.</div>
+<h2>Band</h2>
+<div class="row" style="justify-content:flex-start"><button data-a="sync">Sync now</button><button data-a="find">Buzz band</button><button data-a="o2on">Track oxygen all day</button>
+<label>Heart rate every <select id="int"><option value="">choose</option><option value="5">5 min</option><option value="10">10 min</option><option value="30">30 min</option></select></label>
+<button data-a="csv">Export CSV</button></div>
+<p class="m">Not a medical device.</p>
+</main><script>
+const $=id=>document.getElementById(id),S='6e40fff0-b5a3-f393-e0a9-e50e24dcca9e',L='de5bf728-d711-4e47-af26-65e3012a5dc7';
+let cmd,big,wait=null,q=Promise.resolve(),newHR=false,live=0,hr=[],o2=[];
+const say=t=>$('status').textContent=t,bcd=n=>(n/10|0)*16+n%10;
+let days={};try{days=JSON.parse(localStorage.days||'{}')}catch(e){}
+
+function send(key,p=[]){const f=new Uint8Array(16);f[0]=key;f.set(p,1);f[15]=f.reduce((a,b)=>a+b,0)&255;return cmd.writeValueWithResponse(f)}
+function crc(d){let c=0xffff;for(const b of d){c^=b;for(let i=0;i<8;i++)c=c&1?(c>>1)^0xA001:c>>1}return c}
+function sendBig(a,p){const c=crc(p);return big.writeValueWithoutResponse(new Uint8Array([0xBC,a,p.length&255,p.length>>8,c&255,c>>8,...p]))}
+// one request at a time; take() returns true when the reply is complete
+function ask(key,write,take,ms=6000){const run=()=>new Promise((ok,no)=>{
+ const end=e=>{clearTimeout(t);wait=null;e?no(e):ok()};
+ const t=setTimeout(()=>end(Error('The band didn’t answer')),ms);
+ wait={key,take:d=>{if(take(d))end()},fail:()=>end(Error('The band refused that'))};
+ write().catch(end)});
+ return q=q.catch(()=>{}).then(run)}
+const get=(k,p,take=()=>true,ms)=>ask(k,()=>send(k,p),take,ms);
+
+function onCmd(e){const f=new Uint8Array(e.target.value.buffer),k=f[0]&127,p=f.slice(1,15);
+ if(k===30&&p[0]){$('bpm').textContent=p[0];return}
+ if(wait&&wait.key===k){f[0]&128?wait.fail():wait.take(p)}}
+let buf=[];
+function onBig(e){const f=[...new Uint8Array(e.target.value.buffer)];
+ if(f[0]===0xBC&&f.length>=6)buf=f;else buf.push(...f);
+ if(buf.length-6>=(buf[2]|buf[3]<<8)&&wait&&wait.key==='b'+buf[1])wait.take(buf)}
+
+async function connect(){
+ if(!navigator.bluetooth)return say('No Bluetooth here. Open this page in Bluefy.');
+ try{say('Choosing band…');
+ const dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'H59'}],optionalServices:[S,L]});
+ dev.addEventListener('gattserverdisconnected',()=>{live=0;clearInterval(beat);say('Disconnected')});
+ say('Connecting…');const g=await dev.gatt.connect();
+ const s=await g.getPrimaryService(S),l=await g.getPrimaryService(L);
+ const listen=async(svc,id,fn)=>{const c=await svc.getCharacteristic(id);await c.startNotifications();c.addEventListener('characteristicvaluechanged',fn)};
+ await listen(s,'6e400003-b5a3-f393-e0a9-e50e24dcca9e',onCmd);
+ await listen(l,'de5bf729-d711-4e47-af26-65e3012a5dc7',onBig);
+ cmd=await s.getCharacteristic('6e400002-b5a3-f393-e0a9-e50e24dcca9e');
+ big=await l.getCharacteristic('de5bf72a-d711-4e47-af26-65e3012a5dc7');
+ const n=new Date();
+ await get(1,[...[n.getFullYear()%100,n.getMonth()+1,n.getDate(),n.getHours(),n.getMinutes(),n.getSeconds()].map(bcd),1,((-n.getTimezoneOffset()/60+24)%24)*2+1]);
+ await get(60,[],p=>(newHR=!!(p[7]&8),true));
+ await sync();
+ }catch(e){say(e.message)}}
+
+async function sync(){say('Syncing…');let bat='';
+ await get(3,[],p=>(bat=p[0]+'%',true));
+ await get(72,[],p=>{const v=(i,n=3)=>p.slice(i,i+n).reduce((a,b)=>a*256+b,0);
+  $('steps').textContent=v(0).toLocaleString();$('kcal').textContent=Math.round(v(6)/1000);
+  $('km').textContent=(v(9)/1000).toFixed(2);$('mins').textContent=v(12,2);
+  days[new Date().toLocaleDateString('en-CA')]=v(0);try{localStorage.days=JSON.stringify(days)}catch(e){}return true});
+ hr=[];o2=[];let step=5;
+ try{
+ if(newHR){let i=0,count=1;while(i<count){await ask('b117',()=>sendBig(117,[0,i]),f=>{step=f[7]||step;count=f[8];
+   f.slice(10).forEach(v=>hr.push(v));return true});i++}}
+ else{const n=new Date(),t=Date.UTC(n.getFullYear(),n.getMonth(),n.getDate())/1000;let count=0;
+  await get(21,[t&255,t>>8&255,t>>16&255,t>>>24],p=>{if(p[0]===255)return true;
+   if(p[0]===0){count=p[1];step=p[2]||5;return false}
+   hr.push(...p.slice(p[0]===1?5:1,14));return p[0]>=count-1})}
+ }catch(e){}
+ hr=hr.map((v,i)=>[i*step/60,v]).filter(x=>x[1]&&x[0]<24);
+ try{await ask('b42',()=>sendBig(42,[0]),f=>{for(let i=6;i+49<=f.length;i+=49)if(f[i]===0)
+   for(let h=0;h<24;h++){const max=f[i+1+h*2],min=f[i+2+h*2];if(max)o2.push([h,(max+min)/2])}return true})}catch(e){}
+ draw();say('Synced. Battery '+bat)}
+
+function chart(el,pts,colour,unit){
+ if(!pts.length){$(el).textContent='No readings from the band yet.';return}
+ const ys=pts.map(p=>p[1]),lo=Math.min(...ys),hi=Math.max(...ys),y=v=>112-(v-lo)/(hi-lo||1)*100;
+ $(el).innerHTML=`<svg viewBox="0 0 240 130" preserveAspectRatio="none">${pts.map(p=>`<circle cx="${p[0]*10+2}" cy="${y(p[1])}" r="1.6" fill="var(${colour})"/>`).join('')}</svg>
+ <div class="row"><span>00:00</span><span>12:00</span><span>24:00</span></div>Low ${Math.round(lo)}, high ${Math.round(hi)} ${unit}`}
+function draw(){chart('hrc',hr,'--red','bpm');chart('o2c',o2,'--blue','%');
+ const d=Object.entries(days).sort().slice(-7),m=Math.max(...d.map(x=>x[1]),1);
+ if(d.length)$('daysc').innerHTML=d.map(([k,v])=>`<div>${k.slice(5).split('-').reverse().join('/')}: ${v.toLocaleString()}<div style="height:8px;width:${v/m*100}%;background:var(--ink)"></div></div>`).join('')}
+
+let beat;
+const actions={
+ async live(b){live=!live;clearInterval(beat);await send(30,[live?1:2]);if(live)beat=setInterval(()=>send(30,[3]).catch(()=>{}),18000);
+  b.textContent=live?'Stop live heart rate':'Start live heart rate'},
+ async spo(){say('Measuring, keep still…');let val=0;
+  try{await get(105,[3,0x25],p=>{if(p[1])throw say('Wear the band snugly and retry');val=p[2];return val>0},30000);say('Blood oxygen '+val+'%')}
+  finally{await send(106,[3,val,0])}},
+ sync,
+ async find(){await get(80,[0x55,0xAA])},
+ async o2on(){await get(44,[2,1]);say('All-day oxygen is on')},
+ csv(){const rows=['type,hour,value',...hr.map(x=>'hr,'+x),...o2.map(x=>'spo2,'+x),...Object.entries(days).map(x=>'steps,'+x)];
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows.join('\n')],{type:'text/csv'}));a.download='band.csv';a.click()}
+};
+$('connect').onclick=connect;
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{const a=b.dataset.a;
+ if(!cmd&&a!=='csv')return say('Connect the band first');
+ try{await actions[a](b)}catch(e){if(e)say(e.message)}});
+$('int').onchange=async e=>{if(!cmd||!e.target.value)return say('Connect the band first');
+ try{let c;await get(22,[1],p=>(c=p,true));await get(22,[2,1,+e.target.value,c[3]||5,c[4],c[5]]);say('Saved')}catch(x){say(x.message)}};
+draw();
+</script></body></html>
